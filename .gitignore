@@ -1,0 +1,10 @@
+node_modules
+.env
+.env.*
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+vector_cache.json
+vector_db.json
+scraped_data.json
