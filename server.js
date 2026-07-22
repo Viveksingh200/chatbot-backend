@@ -19,8 +19,9 @@ const path = require('path');
 let productCatalog = "";
 try {
   const scrapedData = JSON.parse(fs.readFileSync(path.join(__dirname, 'scraped_data.json'), 'utf8'));
-  const products = scrapedData.filter(item => typeof item === 'string' && item.startsWith('Amfah Product Information:'));
+  const products = scrapedData.filter(item => typeof item === 'string' && item.startsWith('Amfah Product:'));
   productCatalog = products.join('\n\n');
+  console.log(`Loaded ${products.length} product entries into catalog context.`);
 } catch (e) {
   console.error("Failed to load catalog into context");
 }

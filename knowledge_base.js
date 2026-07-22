@@ -46,20 +46,32 @@ async function getEmbedding(text) {
 // Initialize the knowledge base by embedding all facts
 async function initializeKnowledgeBase() {
   const cachePath = path.join(__dirname, 'vector_cache.json');
+  const scrapedFilePath = path.join(__dirname, 'scraped_data.json');
+
+  // Check if cache exists and is newer than scraped data
   if (fs.existsSync(cachePath)) {
-    console.log('Found vector_cache.json, loading pre-computed embeddings...');
-    try {
-      vectorDb = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-      console.log(`Knowledge base initialized with ${vectorDb.length} facts from cache.`);
-      return;
-    } catch (e) {
-      console.error('Error reading cache:', e);
+    let cacheIsStale = false;
+    if (fs.existsSync(scrapedFilePath)) {
+      const cacheTime = fs.statSync(cachePath).mtimeMs;
+      const dataTime = fs.statSync(scrapedFilePath).mtimeMs;
+      if (dataTime > cacheTime) {
+        console.log('scraped_data.json is newer than vector_cache.json — regenerating embeddings...');
+        cacheIsStale = true;
+      }
+    }
+    if (!cacheIsStale) {
+      console.log('Found vector_cache.json, loading pre-computed embeddings...');
+      try {
+        vectorDb = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+        console.log(`Knowledge base initialized with ${vectorDb.length} facts from cache.`);
+        return;
+      } catch (e) {
+        console.error('Error reading cache:', e);
+      }
     }
   }
 
   let factsToEmbed = dummyFacts;
-  
-  const scrapedFilePath = path.join(__dirname, 'scraped_data.json');
   if (fs.existsSync(scrapedFilePath)) {
     console.log('Found scraped_data.json, loading real data...');
     try {
@@ -74,26 +86,60 @@ async function initializeKnowledgeBase() {
     console.log('No scraped_data.json found, using dummy facts...');
   }
 
-  console.log(`Generating ${factsToEmbed.length} embeddings in batch to avoid rate limits...`);
+  console.log(`Generating ${factsToEmbed.length} embeddings (free tier: 100/min, using batches of 90 with 65s delays)...`);
   vectorDb = [];
   
   const axios = require('axios');
   const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents?key=${process.env.GEMINI_API_KEY}`;
+  const BATCH_SIZE = 90;
   
   try {
-    const requests = factsToEmbed.map(fact => ({
-      model: 'models/gemini-embedding-2',
-      content: { parts: [{ text: fact }] }
-    }));
-    
-    const res = await axios.post(url, { requests });
-    
-    for (let i = 0; i < factsToEmbed.length; i++) {
-      if (res.data.embeddings[i]) {
-        vectorDb.push({
-          text: factsToEmbed[i],
-          embedding: res.data.embeddings[i].values
-        });
+    for (let batchStart = 0; batchStart < factsToEmbed.length; batchStart += BATCH_SIZE) {
+      const batchEnd = Math.min(batchStart + BATCH_SIZE, factsToEmbed.length);
+      const batch = factsToEmbed.slice(batchStart, batchEnd);
+      const batchNum = Math.floor(batchStart / BATCH_SIZE) + 1;
+      const totalBatches = Math.ceil(factsToEmbed.length / BATCH_SIZE);
+      
+      console.log(`  Embedding batch ${batchNum}/${totalBatches} (items ${batchStart + 1}-${batchEnd})...`);
+      
+      const requests = batch.map(fact => ({
+        model: 'models/gemini-embedding-2',
+        content: { parts: [{ text: fact }] }
+      }));
+      
+      // Retry logic for rate limit errors
+      let res;
+      let retries = 5;
+      while (retries > 0) {
+        try {
+          res = await axios.post(url, { requests });
+          break;
+        } catch (err) {
+          if (err.response && err.response.status === 429 && retries > 1) {
+            console.log(`    Rate limited, waiting 65s before retry (${retries - 1} retries left)...`);
+            await new Promise(resolve => setTimeout(resolve, 65000));
+            retries--;
+          } else {
+            throw err;
+          }
+        }
+      }
+      
+      for (let i = 0; i < batch.length; i++) {
+        if (res.data.embeddings[i]) {
+          vectorDb.push({
+            text: batch[i],
+            embedding: res.data.embeddings[i].values
+          });
+        }
+      }
+      
+      console.log(`    ✓ Batch ${batchNum} done (${vectorDb.length} total embeddings so far)`);
+      
+      // Delay between batches to respect free tier rate limit (100 req/min)
+      if (batchEnd < factsToEmbed.length) {
+        console.log(`    Waiting 65s for rate limit reset...`);
+        await new Promise(resolve => setTimeout(resolve, 65000));
       }
     }
     
@@ -125,7 +171,7 @@ async function search(query) {
     scoredItems.sort((a, b) => b.score - a.score);
     
     // Get top 3 results that pass the threshold (lowered to 0.15 for short queries)
-    const topResults = scoredItems.filter(item => item.score > 0.15).slice(0, 3);
+    const topResults = scoredItems.filter(item => item.score > 0.15).slice(0, 5);
     
     if (topResults.length > 0) {
       return topResults.map((r, i) => `[Fact ${i+1}]: ${r.text}`).join('\n\n');
