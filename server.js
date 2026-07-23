@@ -73,9 +73,9 @@ app.get('/', (req, res) => {
   res.send('Chatbot backend with Gemini RAG & Anti-Spam protection is running!');
 });
 
-// Dedicated Email Sending Endpoint
+// Dedicated Email Sending Endpoint (Supports full company contact form)
 app.post('/api/send-email', async (req, res) => {
-  const { email, name, phone, message } = req.body;
+  const { email, name, phone, location, productType, solutionType, message } = req.body;
   if (!email || !email.includes('@')) {
     return res.status(400).json({ error: 'A valid email address is required.' });
   }
@@ -85,7 +85,11 @@ app.post('/api/send-email', async (req, res) => {
       userEmail: email,
       userName: name || 'Website Visitor',
       userPhone: phone || 'Not provided',
-      messageHistory: [{ role: 'user', content: message || 'Inquiry requested via web form' }]
+      userLocation: location || 'Not provided',
+      productType: productType || 'General Inquiry',
+      solutionType: solutionType || 'General Requirements',
+      userMessage: message || '',
+      messageHistory: [{ role: 'user', content: message || 'Inquiry submitted via website contact form' }]
     });
     return res.json({ success: true, message: 'Email sent successfully to company!', details: result });
   } catch (err) {
