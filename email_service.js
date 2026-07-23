@@ -54,8 +54,49 @@ async function sendInquiryEmail({ userEmail, userName = 'Website Visitor', userP
     </div>
   `;
 
+  const emailjsServiceId = process.env.EMAILJS_SERVICE_ID;
+  const emailjsTemplateId = process.env.EMAILJS_TEMPLATE_ID;
+  const emailjsPublicKey = process.env.EMAILJS_PUBLIC_KEY || process.env.EMAILJS_USER_ID;
+  const emailjsPrivateKey = process.env.EMAILJS_PRIVATE_KEY;
+
+  // 1. Try EmailJS API if credentials provided
+  if (emailjsServiceId && emailjsTemplateId && emailjsPublicKey) {
+    try {
+      const payload = {
+        service_id: emailjsServiceId,
+        template_id: emailjsTemplateId,
+        user_id: emailjsPublicKey,
+        ...(emailjsPrivateKey ? { accessToken: emailjsPrivateKey } : {}),
+        template_params: {
+          to_email: companyRecipient,
+          user_email: userEmail,
+          user_name: userName,
+          user_phone: userPhone,
+          subject: emailSubject,
+          message: messageHistory.slice(-6).map(m => `${m.role === 'user' ? 'User' : 'Chatbot'}: ${m.content}`).join('\n')
+        }
+      };
+
+      const response = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (response.ok) {
+        console.log(`[EmailJS Sent] Message sent to ${companyRecipient}`);
+        return { success: true, provider: 'EmailJS', recipient: companyRecipient };
+      } else {
+        const errTxt = await response.text();
+        console.error(`[EmailJS Failed] Status ${response.status}: ${errTxt}`);
+      }
+    } catch (err) {
+      console.error('[EmailJS Request Error]', err.message);
+    }
+  }
+
+  // 2. Try Nodemailer SMTP if credentials provided
   if (smtpUser && smtpPass) {
-    // Send via production SMTP
     const transporter = nodemailer.createTransport({
       host: smtpHost,
       port: smtpPort,
@@ -75,11 +116,11 @@ async function sendInquiryEmail({ userEmail, userName = 'Website Visitor', userP
     });
 
     console.log(`[Email Sent] Message sent to ${companyRecipient}: ${info.messageId}`);
-    return { success: true, messageId: info.messageId, recipient: companyRecipient };
+    return { success: true, provider: 'Nodemailer', messageId: info.messageId, recipient: companyRecipient };
   } else {
     // Development fallback (log email content)
     console.log(`\n======================================================`);
-    console.log(`[SIMULATED EMAIL DISPATCH] (No SMTP credentials configured in .env)`);
+    console.log(`[SIMULATED EMAIL DISPATCH] (No EmailJS or SMTP credentials configured in .env)`);
     console.log(`TO: ${companyRecipient}`);
     console.log(`SUBJECT: ${emailSubject}`);
     console.log(`USER EMAIL: ${userEmail}`);
