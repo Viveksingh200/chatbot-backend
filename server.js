@@ -4,6 +4,7 @@ const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const { GoogleGenAI } = require('@google/genai');
 const { initializeKnowledgeBase, search } = require('./knowledge_base');
+const { sendInquiryEmail } = require('./email_service');
 const fs = require('fs');
 const path = require('path');
 
@@ -19,9 +20,14 @@ const ai = new GoogleGenAI({});
 // Initialize RAG Knowledge Base
 initializeKnowledgeBase();
 
-// Load Product Catalog from Scraped Data
+// Load Product Catalog from Scraped Data & Structured Products DB
 let productCatalog = "";
+let productsCatalogList = [];
 try {
+  if (fs.existsSync(path.join(__dirname, 'products.json'))) {
+    productsCatalogList = JSON.parse(fs.readFileSync(path.join(__dirname, 'products.json'), 'utf8'));
+    console.log(`Loaded ${productsCatalogList.length} structured product entries into memory.`);
+  }
   const scrapedData = JSON.parse(fs.readFileSync(path.join(__dirname, 'scraped_data.json'), 'utf8'));
   const products = scrapedData.filter(item => typeof item === 'string' && item.startsWith('Amfah Product:'));
   productCatalog = products.join('\n\n');
@@ -67,6 +73,27 @@ app.get('/', (req, res) => {
   res.send('Chatbot backend with Gemini RAG & Anti-Spam protection is running!');
 });
 
+// Dedicated Email Sending Endpoint
+app.post('/api/send-email', async (req, res) => {
+  const { email, name, phone, message } = req.body;
+  if (!email || !email.includes('@')) {
+    return res.status(400).json({ error: 'A valid email address is required.' });
+  }
+
+  try {
+    const result = await sendInquiryEmail({
+      userEmail: email,
+      userName: name || 'Website Visitor',
+      userPhone: phone || 'Not provided',
+      messageHistory: [{ role: 'user', content: message || 'Inquiry requested via web form' }]
+    });
+    return res.json({ success: true, message: 'Email sent successfully to company!', details: result });
+  } catch (err) {
+    console.error('Failed to send email:', err);
+    return res.status(500).json({ error: 'Failed to send email inquiry.' });
+  }
+});
+
 // Protected Chat endpoint
 app.post('/api/chat', chatLimiter, async (req, res) => {
   const { messages } = req.body;
@@ -86,6 +113,25 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
     });
   }
 
+  // Detect Email in User's Message
+  const emailRegex = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i;
+  const emailMatch = latestMessage ? latestMessage.match(emailRegex) : null;
+  let detectedEmail = null;
+  let emailDispatched = false;
+
+  if (emailMatch) {
+    detectedEmail = emailMatch[1];
+    try {
+      await sendInquiryEmail({
+        userEmail: detectedEmail,
+        messageHistory: messages
+      });
+      emailDispatched = true;
+    } catch (e) {
+      console.warn('Failed auto-sending inquiry email for', detectedEmail, e.message);
+    }
+  }
+
   try {
     // 1. RETRIEVAL (The "R" in RAG)
     let relevantContext = null;
@@ -99,13 +145,24 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
       parts: [{ text: msg.content }]
     }));
 
-    // 2. AUGMENTATION — System Instruction
-    let systemInstruction = "You are the official chatbot embedded ON the Amfah.com website. DO NOT tell the user to visit Amfah.com. Keep your answers EXTREMELY short and to the point (1-2 sentences). When recommending a product, you MUST ONLY recommend products from the PRODUCT CATALOG below. NEVER make up or hallucinate product names. If no products in the catalog fit the user's needs, ask for more details.\n\n--- PRODUCT CATALOG ---\n" + productCatalog + "\n-----------------------\n";
+    // 2. AUGMENTATION — System Instruction with Product Catalog IDs
+    const catalogPrompt = productsCatalogList.map(p => `ID: "${p.id}" | Name: "${p.name}" | Category: "${p.category}" | Specs: "${p.description}"`).join('\n');
+
+    let systemInstruction = "You are the official chatbot embedded ON the Amfah.com website. DO NOT tell the user to visit Amfah.com. Keep your text answers EXTREMELY short and concise (1 single sentence).\n" +
+      "When recommending products or answering product inquiries, select 1 to 3 relevant product IDs from the CATALOG below and include their exact IDs in the \"products\" array in your JSON output.\n" +
+      "CRITICAL RULE: DO NOT write phone numbers, WhatsApp numbers, email addresses, or contact calls-to-action in your text response, because interactive product cards and contact buttons are automatically generated right below your message in the UI.\n" +
+      "If the query is a general non-product question, leave \"products\" as an empty array []. NEVER make up product IDs outside the catalog list.\n\n" +
+      "--- PRODUCT CATALOG ---\n" + catalogPrompt + "\n-----------------------\n";
+
+    if (detectedEmail && emailDispatched) {
+      systemInstruction += `\n\n[SYSTEM NOTIFICATION]: The user provided their email address (${detectedEmail}). An email inquiry has been automatically dispatched to the AMFAH team. Warmly confirm to the user that their inquiry has been emailed to our experts and we will get back to them at ${detectedEmail}.`;
+    }
+
     if (relevantContext) {
       systemInstruction += `\n\nIMPORTANT CONTEXT (FAQ/Reviews): Answer the user's question using the following information if relevant: "${relevantContext}"`;
     }
 
-    const fullInstruction = systemInstruction + "\n\nIMPORTANT: You MUST return a JSON object with this exact schema: {\"reply\": \"Your short text response\", \"suggestions\": [\"Follow-up Question 1\", \"Follow-up Question 2\"]}";
+    const fullInstruction = systemInstruction + "\n\nIMPORTANT: You MUST return a JSON object with this exact schema: {\"reply\": \"Your short text response\", \"products\": [\"product-id-1\", \"product-id-2\"], \"suggestions\": [\"Follow-up Question 1\", \"Follow-up Question 2\"]}";
 
     // 3. GENERATION with Model Fallback Loop
     let response = null;
@@ -139,11 +196,72 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
     try {
       data = JSON.parse(response.text);
     } catch (e) {
-      data = { reply: response.text, suggestions: [] };
+      data = { reply: response.text, products: [], suggestions: [] };
+    }
+
+    // Resolve product objects from catalog
+    let recommendedProducts = [];
+
+    if (Array.isArray(data.products)) {
+      data.products.forEach(item => {
+        const slug = (typeof item === 'string' ? item : item?.id || item?.slug || '').trim().toLowerCase();
+        const found = productsCatalogList.find(p => p.id.toLowerCase() === slug || p.slug.toLowerCase() === slug);
+        if (found && !recommendedProducts.some(p => p.id === found.id)) {
+          recommendedProducts.push(found);
+        }
+      });
+    }
+
+    // Heuristic Fallback: If AI mentioned products in reply or prompt asked for products but products array was empty
+    if (recommendedProducts.length === 0 && data.reply) {
+      const replyLower = data.reply.toLowerCase();
+      const latestLower = (latestMessage || '').toLowerCase();
+      const isProductQuery = latestLower.includes('product') || latestLower.includes('suggest') || latestLower.includes('recommend') || latestLower.includes('dehumidifier') || latestLower.includes('purifier') || latestLower.includes('ac');
+
+      productsCatalogList.forEach(p => {
+        const nameLower = p.name.toLowerCase();
+        const idLower = p.id.toLowerCase();
+        if (replyLower.includes(idLower) || replyLower.includes(nameLower) || (isProductQuery && replyLower.includes(p.slug))) {
+          if (!recommendedProducts.some(existing => existing.id === p.id)) {
+            recommendedProducts.push(p);
+          }
+        }
+      });
+    }
+
+    // Limit to top 3 products
+    recommendedProducts = recommendedProducts.slice(0, 3);
+
+    // Sanitize text reply: remove contact boilerplate text when product cards/contact bar are present
+    let finalReply = (data.reply || "").trim();
+    if (recommendedProducts.length > 0 && finalReply) {
+      const sentences = finalReply.split(/(?<=[.!?])\s+/);
+      const cleanSentences = sentences.filter(s => {
+        const lower = s.toLowerCase();
+        return !lower.includes('+91') &&
+               !lower.includes('93219') &&
+               !lower.includes('90046') &&
+               !lower.includes('whatsapp') &&
+               !lower.includes('reach out to our team') &&
+               !lower.includes('reach out to team') &&
+               !lower.includes('detailed quote') &&
+               !lower.includes('personalized guidance');
+      });
+      if (cleanSentences.length > 0) {
+        finalReply = cleanSentences.join(' ').trim();
+      }
     }
 
     res.json({
-      reply: data.reply,
+      reply: finalReply,
+      products: recommendedProducts,
+      emailDispatched: emailDispatched,
+      userEmail: detectedEmail,
+      contact: {
+        phone: "+91 93219 91812",
+        whatsapp: "https://wa.me/919004663226?text=Hi%20Amfah,%20I%20have%20an%20inquiry%20about%20your%20products",
+        whatsappNumber: "+91 90046 63226"
+      },
       suggestions: data.suggestions || [],
       timestamp: new Date().toISOString()
     });
